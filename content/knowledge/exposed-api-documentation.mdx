@@ -1,0 +1,190 @@
+---
+title: "Exposed API Documentation"
+description: "Why a public Swagger page is a high-severity finding, not a harmless convenience, and how to keep API docs for your team instead of for the internet."
+topic: "security"
+publishedAt: "2026-12-15"
+tags: ["swagger", "openapi", "api-security", "reconnaissance"]
+difficulty: "beginner"
+relatedContent: ["how-jwt-works"]
+---
+
+## Introduction
+
+Interactive API documentation is one of the best things to happen to backend teams. Swagger UI and other OpenAPI viewers turn a spec into a page where anyone can read every endpoint, see every request body, and fire real requests with a single "Try it out" button.
+
+That last part is the problem. "Anyone" is exactly who can use it when the page is left open.
+
+During a recent security assessment of a staging application, the single most serious finding wasn't a clever injection or a broken access check. It was a Swagger UI page, reachable without logging in, that documented the entire API, finance endpoints included, and had a working request console attached.
+
+This article answers one question: why is open API documentation rated as a high-severity issue, and what does locking it down actually look like?
+
+## The Problem
+
+Attacking an API normally starts with reconnaissance. An attacker has to work out which endpoints exist, what parameters they take, which ones are admin-only, and what a valid request body looks like. That work is slow, noisy, and incomplete. Plenty of routes are never called by the frontend, so watching browser traffic won't reveal them.
+
+Open documentation skips all of it. The spec is a complete, accurate, machine-readable map of the attack surface, written by the people who built it.
+
+It gets worse with an interactive console. Swagger UI's "Authorize" button accepts a Bearer token, and "Try it out" sends real requests. Pair that with a stolen, leaked or low-privilege token, and an attacker has a ready-made client for every endpoint. They don't have to write a single line of code.
+
+"It's only staging" doesn't soften this as much as it sounds. Staging environments usually run the same code as production, often share configuration patterns, and sometimes hold copies of real data. Every weakness the docs reveal on staging is very likely a weakness in production too.
+
+## The Core Concept
+
+API documentation is an internal engineering tool. Serving it publicly hands the full blueprint of your system to people you'd never give it to on purpose.
+
+The fix isn't to stop writing docs. It's to decide who the docs are for and enforce that the same way you'd enforce access to any other internal tool.
+
+## Visual Model
+
+Without the docs, an attacker has to discover the API piece by piece:
+
+```
+Attacker ──► guess /api/users ──► 404
+         ──► watch frontend traffic ──► partial list of routes
+         ──► fuzz parameters ──► slow, noisy, easy to detect
+```
+
+With open docs, the map and the client arrive together:
+
+```
+Attacker ──► GET /swagger ──► every route, every body, every role
+         ──► "Authorize" + any valid token
+         ──► "Try it out" on admin / finance endpoints
+```
+
+The second path is faster, quieter, and complete.
+
+<Callout type="security">
+
+Hiding the UI isn't enough on its own. The raw spec (often at paths like `/swagger.json`, `/openapi.json`, or `/docs-json`) holds the same information, and attackers fetch it directly. Whatever protects the UI has to protect the spec file too.
+
+</Callout>
+
+## Implementation
+
+There are three layers. Use the first wherever you can, and the second and third when docs genuinely need to be online.
+
+### Layer 1: Don't serve docs in production
+
+The simplest protection is not having the page at all. Make docs opt-in with an explicit flag rather than opt-out:
+
+```js
+// Express
+const swaggerUi = require("swagger-ui-express");
+
+if (process.env.ENABLE_API_DOCS === "true") {
+  app.use("/docs", swaggerUi.serve, swaggerUi.setup(spec));
+}
+```
+
+```ts
+// NestJS
+if (process.env.ENABLE_API_DOCS === "true") {
+  const document = SwaggerModule.createDocument(app, config);
+  SwaggerModule.setup("docs", app, document);
+}
+```
+
+An explicit flag is safer than checking `NODE_ENV !== "production"`. Staging servers often run with `NODE_ENV=production` for realistic behaviour, and some run with it unset, so a `NODE_ENV` check can quietly do the opposite of what you meant. A flag that defaults to "off" fails safe: if someone forgets to set it, the docs stay hidden.
+
+### Layer 2: Put docs behind authentication
+
+When docs need to be reachable on a shared environment, require credentials before the page loads:
+
+```js
+// Express
+const basicAuth = require("express-basic-auth");
+
+app.use(
+  "/docs",
+  basicAuth({
+    users: { [process.env.DOCS_USER]: process.env.DOCS_PASS },
+    challenge: true,
+  }),
+  swaggerUi.serve,
+  swaggerUi.setup(spec),
+);
+```
+
+```ts
+// NestJS: register the middleware before SwaggerModule.setup
+import basicAuth from "express-basic-auth";
+
+app.use(
+  ["/docs", "/docs-json"],
+  basicAuth({
+    users: { [process.env.DOCS_USER]: process.env.DOCS_PASS },
+    challenge: true,
+  }),
+);
+SwaggerModule.setup("docs", app, document);
+```
+
+Notice the NestJS version protects `/docs-json` as well, since that's where Nest serves the raw spec. Basic auth only protects anything over HTTPS, because the credentials travel with every request.
+
+### Layer 3: Reduce what the page can do
+
+Add these on top of Layers 1 and 2. None of them replaces authentication:
+
+- **Restrict by network.** An IP allowlist, a VPN, or an internal-only ingress keeps the page off the public internet entirely.
+- **Disable the request console where nobody needs it.** Swagger UI's `supportedSubmitMethods` option controls which HTTP methods get a "Try it out" button. An empty list turns it into a read-only reference:
+
+```js
+swaggerUi.setup(spec, {
+  swaggerOptions: { supportedSubmitMethods: [] },
+});
+```
+
+- **Split public and internal specs.** If you do publish docs for external developers, generate them from only the endpoints those developers are meant to use. Admin and internal routes stay out of the public spec entirely.
+
+## Trade-offs
+
+**Advantages of locking docs down**
+
+- Removes free reconnaissance: attackers are back to slow, noisy discovery.
+- Removes a ready-made attack client for anyone holding a token.
+- Hides internal and admin endpoints that were never meant to be visible.
+
+**Costs**
+
+- Slightly more friction for your own team and for frontend or mobile developers who rely on the docs.
+- Another set of credentials or network rules to manage.
+- Public API products genuinely need public docs, so for them the work becomes curating a separate spec rather than hiding one.
+
+**When open docs are fine**
+
+When the API is a public product meant for third-party developers, and the published spec contains only what those developers are meant to call. The mistake isn't publishing docs. It's publishing internal ones.
+
+## Common Mistakes
+
+**Protecting the UI but not the spec file.** The UI page is just a viewer. If `/openapi.json` is still public, nothing has been hidden.
+
+**Relying on an obscure path.** Moving docs from `/swagger` to `/internal-docs-v2` doesn't stop anyone for long. Automated scanners try long wordlists of documentation paths, and an obscure URL tends to leak through logs, screenshots and frontend code anyway.
+
+**Gating on `NODE_ENV`.** As covered above, staging and production can share the same `NODE_ENV`, so an environment-name check isn't a reliable control. Use an explicit opt-in flag.
+
+**Treating staging as harmless.** Staging usually mirrors production code and configuration. A weakness the docs reveal on staging is a map of production too.
+
+**Leaving the console active by default.** Even behind authentication, everyone who can open the page can send live requests. Turn the console off unless people actually use it.
+
+## Real-world Examples
+
+Documentation paths like `/swagger`, `/swagger/index.html`, `/api-docs` and `/openapi.json` sit in the standard wordlists that security scanners and penetration testers run against every target. Finding one open is routine, which is exactly why it rarely survives a real assessment unnoticed.
+
+In the assessment that prompted this article, the open Swagger page was rated **High**, ahead of every other finding. It covered financial and budget endpoints, accepted Bearer tokens, and allowed live requests, all without logging in first. The fix recommended was the combination above: remove it where it isn't needed, and put authentication in front of it everywhere else.
+
+## Key Takeaways
+
+- Open API docs give attackers a complete map of your system, and an interactive console gives them a client for it.
+- Protect the raw spec file as well as the UI page.
+- Make docs opt-in with an explicit flag; don't rely on `NODE_ENV` or obscure paths.
+- Where docs must be online, require authentication and limit network access.
+- Staging deserves the same care as production, because it usually reveals production's weaknesses.
+
+**Quick check:** open your app in an incognito window and try `/swagger`, `/docs`, `/api-docs` and `/openapi.json`. If anything loads, fix it today.
+
+## Related Learning
+
+Exposed docs are dangerous partly because of what an attacker can do with a token. [How JWT Works](/knowledge/how-jwt-works) covers why a leaked JWT stays useful until it expires, and why planning for revocation matters as much as signing tokens correctly.
+
+Browse more of the [Security topic](/knowledge/security) for related reading on authentication, authorization, and secure-by-default engineering.
